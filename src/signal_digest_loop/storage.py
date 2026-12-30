@@ -37,6 +37,10 @@ def read_json(path: Path, default: Any = None) -> Any:
             return json.load(handle)
     except FileNotFoundError:
         return default
+    except (json.JSONDecodeError, UnicodeError, ValueError, RecursionError) as exc:
+        raise ContractError(f"invalid JSON in {path.name}") from exc
+    except OSError as exc:
+        raise ContractError(f"cannot read JSON file: {path.name}") from exc
 
 
 def atomic_write_bytes(path: Path, data: bytes) -> None:
@@ -107,7 +111,7 @@ def exclusive_lock(
                     pass
                 continue
             if time.monotonic() >= deadline:
-                raise ContractError(f"state lock is busy: {path}") from exc
+                raise ContractError(f"state lock is busy: {path.name}") from exc
             time.sleep(0.05)
     try:
         os.write(descriptor, f"pid={os.getpid()}\n".encode("ascii"))

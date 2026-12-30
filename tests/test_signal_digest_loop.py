@@ -468,6 +468,240 @@ engagement = "engagement"
         next_packet = prepare_packet(settings, now=NOW + timedelta(hours=3))
         self.assertEqual(next_packet["shortlist"], [])
 
+    def test_commit_conflict_preserves_state_and_works_with_receipts_alone(self) -> None:
+        settings, packet = self.four_item_packet()
+        decision = self.three_to_one_decision(packet)
+        directory = settings.state_dir / "receipts" / "commits"
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / "partial.json").write_bytes(b"{")
+        first = commit_decision(settings, packet, decision, now=NOW)
+        state = settings.state_dir / "state.json"
+        files = {p.name: p.read_bytes() for p in directory.glob("*.json")}
+        other = no_signal_decision(packet, "No qualifying evidence.")
+        for with_state in (True, False):
+            with self.subTest(with_state=with_state):
+                if not with_state:
+                    state.unlink()
+                before = state.read_bytes() if with_state else None
+                with self.assertRaisesRegex(ContractError, first["receipt_id"]):
+                    commit_decision(settings, packet, other, now=NOW + timedelta(hours=1))
+                self.assertEqual(state.read_bytes() if state.exists() else None, before)
+                self.assertEqual({p.name: p.read_bytes() for p in directory.glob("*.json")}, files)
+                self.assertEqual(create_digest(settings)["receipt_count"], 1)
+        with self.assertRaisesRegex(ContractError, "collision"):
+            commit_decision(settings, dict(packet, extra=True), decision, now=NOW)
+
+    def test_commit_index_blocks_conflicts_and_repairs_missing_receipt(self) -> None:
+        settings, packet = self.four_item_packet()
+        decision = self.three_to_one_decision(packet)
+        state = settings.state_dir / "state.json"
+        state.write_text('{"processed": {}}')  # Legacy state without an index.
+        first = commit_decision(settings, packet, decision, now=NOW)
+        before = state.read_bytes()
+        self.assertEqual(
+            json.loads(before)["committed_packets"][packet["packet_id"]],
+            {key: first[key] for key in ("receipt_id", "packet_digest", "committed_at")},
+        )
+        path = settings.state_dir / "receipts" / "commits" / f"{first['receipt_id']}.json"
+        path.write_bytes(b"{")
+        other = no_signal_decision(packet, "No qualifying evidence.")
+        with self.assertRaisesRegex(ContractError, first["receipt_id"]):
+            commit_decision(settings, packet, other, now=NOW)
+        self.assertEqual(path.read_bytes(), b"{")
+        path.unlink()
+        with self.assertRaisesRegex(ContractError, "different decision"):
+            commit_decision(settings, dict(packet, extra=True), decision, now=NOW)
+        repaired = commit_decision(settings, packet, decision, now=NOW + timedelta(days=1))
+        self.assertEqual(repaired, first)
+        self.assertEqual(json.loads(path.read_bytes()), first)
+        self.assertEqual(state.read_bytes(), before)
+
+    def test_retry_rejects_corrupt_existing_receipt(self) -> None:
+        settings, packet = self.four_item_packet()
+        decision = self.three_to_one_decision(packet)
+        first = commit_decision(settings, packet, decision, now=NOW)
+        path = settings.state_dir / "receipts" / "commits" / f"{first['receipt_id']}.json"
+        for field in ("type", "receipt_id", "packet_id", "packet_digest", "decision", None):
+            with self.subTest(field=field):
+                data = json.dumps(dict(first, **{field: "wrong"}) if field else None)
+                path.write_text(data)
+                with self.assertRaisesRegex(ContractError, "collision or corrupt receipt"):
+                    commit_decision(settings, packet, decision, now=NOW)
+                self.assertEqual(path.read_text(), data)
+
+    def test_config_path_errors_are_redacted(self) -> None:
+        with self.assertRaises(ConfigError):
+            load_settings("~no_such_user/config.toml")
+        self.write_config()
+        self.config.write_text(self.config.read_text().replace("feed.json", "~no_such_user/feed.json"))
+        for path in (self.config, self.root / "missing.toml", self.root):
+            with self.subTest(path=path), self.assertRaises(ConfigError) as error:
+                load_settings(path)
+            self.assertNotIn(str(self.root), str(error.exception))
+
+    def test_invalid_numeric_settings_and_unreadable_config(self) -> None:
+        with self.assertRaises(ConfigError):
+            load_settings(self.root)
+        self.write_config()
+        template = self.config.read_text()
+        for line, values in (
+            ("processed_ttl_hours = 336", ("nan", "inf", "-inf", "true")),
+            ("promotion_threshold = 0.1", ("true",)),
+            ("weight = 1.0", ("true",)),
+            ("shortlist_limit = 5", ("true", "1.9")),
+        ):
+            for value in values:
+                with self.subTest(line=line, value=value):
+                    self.config.write_text(template.replace(line, line.split("=")[0] + "= " + value))
+                    with self.assertRaises(ConfigError):
+                        load_settings(self.config)
+
+    def test_bad_state_is_never_treated_as_missing(self) -> None:
+        settings, _ = self.four_item_packet()
+        state = settings.state_dir / "state.json"
+        for data in (b"{", b"\xff", b"null", b'{"committed_packets":[]}', b"[" * 100_000 + b"]" * 100_000):
+            with self.subTest(data=data):
+                state.write_bytes(data)
+                with self.assertRaises(ContractError):
+                    prepare_packet(settings, now=NOW)
+                self.assertEqual(state.read_bytes(), data)
+        state.unlink()
+        state.mkdir()
+        with self.assertRaises(ContractError):
+            prepare_packet(settings, now=NOW)
+
+    def test_feedback_rejects_id_alias_and_invalid_multipliers(self) -> None:
+        self.write_config()
+        settings = load_settings(self.config)
+        event = submit_feedback(settings, source="feed", outcome="positive", apply=True, now=NOW)
+        rid = event["receipt_id"]
+        path = settings.state_dir / "receipts" / "feedback" / f"{rid}.json"
+        target = json.loads(path.read_bytes())
+        state = settings.state_dir / "state.json"
+        before = state.read_bytes()
+        with self.assertRaises(ContractError):
+            submit_feedback(settings, undo_receipt_id=rid + ".", apply=True, now=NOW)
+        for key in ("previous_multiplier", "new_multiplier"):
+            for bad in (None, True, "bad", "1.0", -1, 0, 0.1, 2, float("nan"), float("inf"), float("-inf"), 10**400):
+                with self.subTest(key=key, bad=bad):
+                    altered = target.copy()
+                    if bad is None:
+                        del altered[key]
+                    else:
+                        altered[key] = bad
+                    path.write_text(json.dumps(altered))
+                    with self.assertRaisesRegex(ContractError, key):
+                        submit_feedback(settings, undo_receipt_id=rid, apply=True, now=NOW)
+        self.assertEqual(state.read_bytes(), before)
+
+    def test_digest_date_and_markdown_links(self) -> None:
+        settings, packet = self.four_item_packet()
+        commit_decision(settings, packet, self.three_to_one_decision(packet), now=NOW)
+        for date in ("", "2026-8-2", "2026-02-29", "20260802", "2026-08-02\n"):
+            with self.subTest(date=date), self.assertRaisesRegex(ContractError, "YYYY-MM-DD"):
+                create_digest(settings, date=date)
+        self.assertEqual(create_digest(settings, date="2024-02-29")["receipt_count"], 0)
+        digest = create_digest(settings, date="2026-08-02")
+        url = "https://example.invalid/a(<>)\r\n### injected\t\x00"
+        digest["entries"][0]["url"] = url
+        digest["worth_knowing_entries"][0]["source_ref"] = url
+        rendered = digest_markdown(digest)
+        self.assertEqual(rendered.count("a%28%3C%3E%29%0D%0A###%20injected%09%00"), 2)
+        self.assertNotIn("\n### injected", rendered)
+
+    def test_source_path_only_substitutes_date(self) -> None:
+        folder = self.root / "dir{1}"
+        folder.mkdir()
+        self.write_source(
+            [{"title": "Synthetic change", "text": "Maintenance"}],
+            folder / "{date}-2026-08-02.json",
+        )
+        self.write_config()
+        self.config.write_text(self.config.read_text().replace("feed.json", "dir{1}/{{date}}-{date}.json"))
+        packet = prepare_packet(load_settings(self.config), now=NOW)
+        self.assertEqual(packet["shortlist"][0]["title"], "Synthetic change")
+
+    def test_cli_digest_errors_exit_cleanly(self) -> None:
+        self.write_config()
+        for args in (["--output", str(self.root)], ["--date", "2026-02-30"]):
+            with self.subTest(args=args):
+                result = subprocess.run(
+                    [sys.executable, "-m", "signal_digest_loop", "digest", "-c", str(self.config), *args],
+                    env=dict(os.environ, PYTHONPATH=str(PROJECT / "src")),
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(result.returncode, 2)
+                self.assertTrue(result.stderr.startswith("signal-digest: error:"))
+                self.assertNotIn("Traceback", result.stderr)
+                self.assertNotIn(str(self.root), result.stderr)
+
+    def test_xreach_io_failures_nested_output_and_counts(self) -> None:
+        adapter = PROJECT / "examples" / "adapters" / "xreach_to_jsonl.py"
+        out = self.root / "nested" / "dir" / "signals.jsonl"
+        command = [sys.executable, str(adapter), str(self.source), "--output"]
+        for data in (None, b"\xff", b"{", b"[]"):
+            with self.subTest(data=data):
+                if data is not None:
+                    self.source.write_bytes(data)
+                # Only the valid export should reach the failing directory replacement.
+                target = self.root if data == b"[]" else out
+                result = subprocess.run(command + [str(target)], capture_output=True, text=True)
+                self.assertFalse(out.exists())
+                self.assertEqual(result.returncode, 2)
+                self.assertTrue(result.stderr.startswith("xreach_to_jsonl:"))
+                self.assertNotIn("Traceback", result.stderr)
+                self.assertNotIn(str(self.root), result.stderr)
+                self.assertFalse(list(self.root.glob(".xreach-*")))
+        self.write_source([
+            {
+                "id": "1",
+                "likeCount": 42,
+                "replyCount": None,
+                "quoteCount": "bad",
+                "bookmarkCount": True,
+                "retweetCount": 2.5,
+            }
+        ])
+        subprocess.run(command + [str(out)], check=True)
+        counts = json.loads(out.read_bytes())["engagement"]
+        self.assertEqual(
+            counts,
+            {"likeCount": 42, "replyCount": 0, "quoteCount": 0, "bookmarkCount": 0, "retweetCount": 2.5},
+        )
+
+    def test_xreach_negative_counts_and_invalid_unicode(self) -> None:
+        adapter = PROJECT / "examples" / "adapters" / "xreach_to_jsonl.py"
+        command = [sys.executable, str(adapter), "-"]
+        result = subprocess.run(
+            command, input='[{"id":"1","likeCount":-2,"replyCount":-0.5}]',
+            capture_output=True, text=True, check=True,
+        )
+        counts = json.loads(result.stdout)["engagement"]
+        self.assertEqual((counts["likeCount"], counts["replyCount"]), (0, 0))
+        for data in (
+            r'[{"id":"1","text":"\ud800"}]',
+            r'[{"id":"1","text":"\udc80"}]',
+            "[" * 100_000 + "]" * 100_000,
+        ):
+            result = subprocess.run(command, input=data, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 2)
+            self.assertNotIn("Traceback", result.stderr)
+
+    @unittest.skipUnless(Path("/dev/full").exists(), "requires /dev/full")
+    def test_stdout_flush_failure_exits_cleanly(self) -> None:
+        self.write_config()
+        self.write_source([{"id": "1"}])
+        adapter = PROJECT / "examples" / "adapters" / "xreach_to_jsonl.py"
+        for args in (["-m", "signal_digest_loop", "digest", "-c", str(self.config)],
+                     [str(adapter), str(self.source)]):
+            with self.subTest(args=args), open("/dev/full", "wb") as output:
+                result = subprocess.run(
+                    [sys.executable, *args], stdout=output, stderr=subprocess.PIPE, text=True,
+                    env=dict(os.environ, PYTHONPATH=str(PROJECT / "src")),
+                )
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertNotIn("Exception ignored", result.stderr)
+
     def test_zero_cycle_and_digest_use_commit_receipts(self) -> None:
         self.write_source(
             [

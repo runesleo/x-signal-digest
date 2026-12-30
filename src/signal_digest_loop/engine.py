@@ -9,10 +9,11 @@ import re
 import subprocess
 import tempfile
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .config import Settings
@@ -32,6 +33,7 @@ from .storage import (
 PACKET_SCHEMA = "1.0"
 RECEIPT_SCHEMA = "1.0"
 STATE_SCHEMA = "1.0"
+_MISSING = object()
 MAX_ANALYZER_STDOUT_BYTES = 1_048_576
 MAX_ANALYZER_STDERR_BYTES = 65_536
 
@@ -54,6 +56,7 @@ def _empty_state() -> dict[str, Any]:
         "schema_version": STATE_SCHEMA,
         "updated_at": None,
         "processed": {},
+        "committed_packets": {},
         "source_weight_multipliers": {},
         "feedback_reversals": {},
     }
@@ -68,14 +71,14 @@ def _lock_path(settings: Settings) -> Path:
 
 
 def _load_state(settings: Settings, now: datetime) -> dict[str, Any]:
-    raw = read_json(_state_path(settings), default=None)
-    if raw is None:
+    raw = read_json(_state_path(settings), default=_MISSING)
+    if raw is _MISSING:
         return _empty_state()
     if not isinstance(raw, dict):
         raise ContractError("state.json must contain an object")
     state = _empty_state()
     state.update(raw)
-    for key in ("processed", "source_weight_multipliers", "feedback_reversals"):
+    for key in ("processed", "committed_packets", "source_weight_multipliers", "feedback_reversals"):
         if not isinstance(state.get(key), dict):
             raise ContractError(f"state.{key} must be an object")
     active: dict[str, Any] = {}
@@ -303,12 +306,47 @@ def commit_decision(
         "source_health": resolved_packet.get("source_health", []),
     }
     with exclusive_lock(_lock_path(settings)):
-        existing = read_json(receipt_path, default=None)
-        if existing is not None:
-            if not isinstance(existing, dict) or existing.get("packet_digest") != receipt["packet_digest"]:
-                raise ContractError(f"receipt id collision: {receipt_id}")
-            return existing
         state = _load_state(settings, committed_at)
+        packet_id = resolved_packet["packet_id"]
+        recorded = state["committed_packets"].get(packet_id, _MISSING)
+        if recorded is not _MISSING:
+            if not isinstance(recorded, dict) or not isinstance(recorded.get("committed_at"), str):
+                raise ContractError(f"invalid state.committed_packets entry: {packet_id}")
+            recorded_id = recorded.get("receipt_id")
+            if recorded_id != receipt_id or recorded.get("packet_digest") != receipt["packet_digest"]:
+                raise ContractError(
+                    f"packet already committed with a different decision: {packet_id} "
+                    f"(existing receipt: {recorded_id})"
+                )
+
+        collision = f"receipt id collision or corrupt receipt: {receipt_id}"
+        try:
+            existing = read_json(receipt_path, default=_MISSING)
+        except ContractError as exc:
+            raise ContractError(collision) from exc
+        if existing is not _MISSING and (
+            not isinstance(existing, dict)
+            or existing.get("type") != "commit"
+            or existing.get("receipt_id") != receipt_id
+            or existing.get("packet_id") != packet_id
+            or existing.get("packet_digest") != receipt["packet_digest"]
+            or existing.get("decision") != validated
+        ):
+            raise ContractError(collision)
+        for prior in _commit_receipts(settings):
+            if prior.get("packet_id") == packet_id and prior.get("receipt_id") != receipt_id:
+                raise ContractError(
+                    f"packet already committed with a different decision: {packet_id} "
+                    f"(existing receipt: {prior.get('receipt_id')})"
+                )
+        if existing is not _MISSING:
+            return existing
+        if recorded is not _MISSING:
+            # Complete an interrupted commit without extending the processed TTL.
+            receipt["committed_at"] = recorded["committed_at"]
+            atomic_write_json(receipt_path, receipt)
+            return receipt
+
         _mark_processed(
             state,
             resolved_packet,
@@ -317,6 +355,11 @@ def commit_decision(
             settings.loop.processed_ttl_hours,
         )
         state["updated_at"] = iso_utc(committed_at)
+        state["committed_packets"][packet_id] = {
+            "receipt_id": receipt_id,
+            "packet_digest": receipt["packet_digest"],
+            "committed_at": receipt["committed_at"],
+        }
         # State first makes a retry safe if interruption occurs before receipt
         # creation; the deterministic receipt id completes the transaction.
         atomic_write_json(_state_path(settings), state)
@@ -422,31 +465,33 @@ def run_cycle(
     return result
 
 
-def _commit_receipts(settings: Settings) -> list[dict[str, Any]]:
+def _commit_receipts(settings: Settings) -> Iterator[dict[str, Any]]:
     directory = settings.state_dir / "receipts" / "commits"
-    receipts: list[dict[str, Any]] = []
-    if not directory.is_dir():
-        return receipts
     for path in sorted(directory.glob("*.json")):
         try:
             payload = read_json(path)
-        except (OSError, json.JSONDecodeError):
+        except ContractError:
             continue
         if isinstance(payload, dict) and payload.get("type") == "commit":
-            receipts.append(payload)
-    return receipts
+            yield payload
 
 
 def create_digest(settings: Settings, *, date: str | None = None) -> dict[str, Any]:
     """Create a summary using commit receipts as its only input data."""
 
-    receipts = _commit_receipts(settings)
     if date is not None:
-        receipts = [
-            receipt
-            for receipt in receipts
-            if str(receipt.get("committed_at", ""))[:10] == date
-        ]
+        message = "digest date must be in YYYY-MM-DD format"
+        if not isinstance(date, str) or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", date):
+            raise ContractError(message)
+        try:
+            datetime.strptime(date, "%Y-%m-%d")
+        except ValueError as exc:
+            raise ContractError(message) from exc
+    receipts = [
+        receipt
+        for receipt in _commit_receipts(settings)
+        if date is None or str(receipt.get("committed_at", ""))[:10] == date
+    ]
     promoted = [receipt for receipt in receipts if receipt.get("selection") is not None]
     source_counts = Counter(
         str(receipt.get("selected_candidate", {}).get("source"))
@@ -547,12 +592,7 @@ def digest_markdown(digest: dict[str, Any]) -> str:
         lines.extend(["", "## Worth knowing", ""])
         for entry in awareness_entries:
             title = _markdown_text(entry.get("title") or entry.get("candidate_id") or "Untitled signal")
-            source_ref = entry.get("source_ref")
-            safe_ref = (
-                str(source_ref).replace(" ", "%20").replace(")", "%29")
-                if str(source_ref).startswith(("http://", "https://"))
-                else ""
-            )
+            safe_ref = _markdown_url(entry.get("source_ref"))
             label = f"[{title}]({safe_ref})" if safe_ref else title
             evidence_status = _markdown_text(entry.get("evidence_status") or "unspecified")
             selected_marker = " — formally selected" if entry.get("formal_selected") else ""
@@ -576,13 +616,18 @@ def digest_markdown(digest: dict[str, Any]) -> str:
         lines.extend(["", "## Formal selections", ""])
         for entry in entries:
             title = _markdown_text(entry.get("title") or entry.get("candidate_id") or "Untitled signal")
-            url = entry.get("url")
-            safe_url = str(url).replace(" ", "%20").replace(")", "%29") if str(url).startswith(("http://", "https://")) else ""
+            safe_url = _markdown_url(entry.get("url"))
             label = f"[{title}]({safe_url})" if safe_url else title
             dispositions = ", ".join(_markdown_text(item) for item in entry.get("dispositions", [])) or "unspecified"
             source = _markdown_text(entry.get("source", "unknown"))
             lines.append(f"- {label} — {source} — {dispositions}")
     return "\n".join(lines) + "\n"
+
+
+def _markdown_url(value: Any) -> str:
+    if not isinstance(value, str) or not value.startswith(("http://", "https://")):
+        return ""
+    return re.sub(r"[\s\x00-\x1f\x7f-\x9f()<>]", lambda match: quote(match[0]), value)
 
 
 def _markdown_text(value: Any) -> str:
@@ -670,6 +715,24 @@ class _null_lock:
         return None
 
 
+def _feedback_multiplier(settings: Settings, target: dict[str, Any], field: str) -> float:
+    value = target.get(field)
+    message = f"invalid feedback receipt field: {field}"
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ContractError(message)
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ContractError(message) from exc
+    if (
+        not math.isfinite(parsed)
+        or parsed <= 0
+        or not settings.loop.feedback_min_multiplier <= parsed <= settings.loop.feedback_max_multiplier
+    ):
+        raise ContractError(message)
+    return parsed
+
+
 def _undo_feedback(
     settings: Settings,
     receipt_id: str,
@@ -679,7 +742,12 @@ def _undo_feedback(
 ) -> dict[str, Any]:
     target_path = settings.state_dir / "receipts" / "feedback" / f"{safe_name(receipt_id)}.json"
     target = read_json(target_path, default=None)
-    if not isinstance(target, dict) or target.get("type") != "feedback" or target.get("action") != "adjust":
+    if (
+        not isinstance(target, dict)
+        or target.get("receipt_id") != receipt_id
+        or target.get("type") != "feedback"
+        or target.get("action") != "adjust"
+    ):
         raise ContractError(f"feedback receipt not found or not reversible: {receipt_id}")
     source = target.get("source")
     if not isinstance(source, str):
@@ -689,8 +757,8 @@ def _undo_feedback(
         if receipt_id in state["feedback_reversals"]:
             raise ContractError(f"feedback receipt is already reversed: {receipt_id}")
         current = _effective_multiplier(state, source)
-        expected = float(target["new_multiplier"])
-        before = float(target["previous_multiplier"])
+        expected = _feedback_multiplier(settings, target, "new_multiplier")
+        before = _feedback_multiplier(settings, target, "previous_multiplier")
         if not math.isclose(current, expected, abs_tol=1e-9):
             raise ContractError(
                 "feedback cannot be undone after a later adjustment; undo newer receipts first"

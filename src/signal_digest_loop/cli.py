@@ -131,7 +131,7 @@ def _read_decision(path: str) -> dict[str, Any]:
         else:
             with Path(path).expanduser().open("r", encoding="utf-8") as handle:
                 payload = json.load(handle)
-    except (OSError, json.JSONDecodeError) as exc:
+    except (ValueError, RecursionError) as exc:
         raise SignalDigestError(f"cannot read decision JSON: {exc}") from exc
     if not isinstance(payload, dict):
         raise SignalDigestError("decision JSON root must be an object")
@@ -146,7 +146,14 @@ def _emit(text: str, output: str | None = None) -> None:
     if output and output != "-":
         atomic_write_text(Path(output).expanduser().resolve(), text)
     else:
-        sys.stdout.write(text)
+        try:
+            sys.stdout.write(text)
+            sys.stdout.flush()
+        except OSError:
+            # Avoid a second failed flush at interpreter shutdown (exit 120).
+            if sys.stdout is sys.__stdout__:
+                sys.stdout = None
+            raise
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -158,7 +165,7 @@ def main(argv: list[str] | None = None) -> int:
         if arguments.command == "init":
             target = Path(arguments.path).expanduser().resolve()
             if target.exists() and not arguments.force:
-                raise SignalDigestError(f"configuration already exists: {target}")
+                raise SignalDigestError(f"configuration already exists: {target.name}")
             atomic_write_text(target, DEFAULT_CONFIG)
             _emit(_json_text({"status": "initialized", "config": str(target)}))
             return 0
@@ -203,6 +210,9 @@ def main(argv: list[str] | None = None) -> int:
         else:  # pragma: no cover - argparse guarantees a known command.
             parser.error(f"unsupported command: {arguments.command}")
         return 0
+    except OSError as exc:
+        print(f"signal-digest: error: {exc.strerror or type(exc).__name__}", file=sys.stderr)
+        return 2
     except (SignalDigestError, ValueError) as exc:
         print(f"signal-digest: error: {exc}", file=sys.stderr)
         return 2

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -117,10 +118,14 @@ engagement = "engagement"
 
 
 def _positive_float(value: Any, label: str, default: float) -> float:
+    if isinstance(value, bool):
+        raise ConfigError(f"{label} must be a number")
     try:
         parsed = float(default if value is None else value)
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError, OverflowError) as exc:
         raise ConfigError(f"{label} must be a number") from exc
+    if not math.isfinite(parsed):
+        raise ConfigError(f"{label} must be finite")
     if parsed <= 0:
         raise ConfigError(f"{label} must be greater than zero")
     return parsed
@@ -145,8 +150,11 @@ def _bounded_int(value: Any, label: str, default: int, low: int, high: int) -> i
 def _resolve(base: Path, raw: Any, label: str) -> Path:
     if not isinstance(raw, str) or not raw.strip():
         raise ConfigError(f"{label} must be a non-empty path")
-    expanded = Path(raw).expanduser()
-    return expanded if expanded.is_absolute() else (base / expanded).resolve()
+    try:
+        expanded = Path(raw).expanduser()
+        return expanded if expanded.is_absolute() else (base / expanded).resolve()
+    except (RuntimeError, OSError) as exc:
+        raise ConfigError(f"cannot resolve {label}") from exc
 
 
 def _command(value: Any) -> tuple[str, ...]:
@@ -168,14 +176,19 @@ def load_settings(path: str | Path) -> Settings:
     contains the TOML file, making a project directory safely relocatable.
     """
 
-    config_path = Path(path).expanduser().resolve()
+    try:
+        config_path = Path(path).expanduser().resolve()
+    except (RuntimeError, OSError) as exc:
+        raise ConfigError(f"cannot resolve configuration: {Path(path).name}") from exc
     try:
         with config_path.open("rb") as handle:
             payload = tomllib.load(handle)
     except FileNotFoundError as exc:
-        raise ConfigError(f"configuration not found: {config_path}") from exc
+        raise ConfigError(f"configuration not found: {config_path.name}") from exc
+    except (OSError, UnicodeDecodeError) as exc:
+        raise ConfigError(f"cannot read configuration: {config_path.name}") from exc
     except tomllib.TOMLDecodeError as exc:
-        raise ConfigError(f"invalid TOML in {config_path}: {exc}") from exc
+        raise ConfigError(f"invalid TOML in {config_path.name}: {exc}") from exc
     if not isinstance(payload, dict):
         raise ConfigError("configuration root must be a TOML table")
 
@@ -196,12 +209,7 @@ def load_settings(path: str | Path) -> Settings:
     )
     if minimum >= maximum:
         raise ConfigError("loop.feedback_min_multiplier must be below feedback_max_multiplier")
-    try:
-        shortlist_limit = int(loop_raw.get("shortlist_limit", 10))
-    except (TypeError, ValueError) as exc:
-        raise ConfigError("loop.shortlist_limit must be an integer") from exc
-    if not 1 <= shortlist_limit <= 1000:
-        raise ConfigError("loop.shortlist_limit must be between 1 and 1000")
+    shortlist_limit = _bounded_int(loop_raw.get("shortlist_limit"), "loop.shortlist_limit", 10, 1, 1000)
     threshold = _bounded_float(
         loop_raw.get("promotion_threshold"), "loop.promotion_threshold", 0.55, 0.01, 1.0
     )

@@ -302,7 +302,8 @@ def load_source(
 ) -> LoadedSource:
     """Read one configured local source without mutating it."""
 
-    path = Path(str(source.path).format(date=local_date))
+    replacements = {"{{": "{", "}}": "}", "{date}": local_date}
+    path = Path(re.sub(r"\{\{|\}\}|\{date\}", lambda m: replacements[m[0]], str(source.path)))
     health: dict[str, Any] = {
         "name": source.name,
         "type": source.kind,
