@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import sys
 import tempfile
@@ -46,6 +47,14 @@ class ExportShapeError(ValueError):
     """The input is not an xreach item export (e.g. an error response)."""
 
 
+def _count(value: Any) -> int | float:
+    if isinstance(value, int) and not isinstance(value, bool):
+        return max(0, value)
+    if isinstance(value, float) and math.isfinite(value):
+        return max(0, value)
+    return 0
+
+
 def convert(payload: Any, *, include_retweets: bool = False) -> list[dict[str, Any]]:
     if isinstance(payload, list):
         items = payload
@@ -69,10 +78,24 @@ def convert(payload: Any, *, include_retweets: bool = False) -> list[dict[str, A
                 "url": f"https://x.com/{handle}/status/{item['id']}",
                 "text": text,
                 "published_at": _published(item.get("createdAt")),
-                "engagement": {key: item.get(key, 0) for key in ENGAGEMENT_KEYS},
+                "engagement": {key: _count(item.get(key)) for key in ENGAGEMENT_KEYS},
             }
         )
     return rows
+
+
+def _write_output(output: str, text: str) -> None:
+    target = os.path.abspath(output)
+    os.makedirs(os.path.dirname(target), exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(target), prefix=".xreach-", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+        os.replace(tmp, target)
+    except BaseException:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+        raise
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -88,23 +111,26 @@ def main(argv: list[str] | None = None) -> int:
             with open(args.path, encoding="utf-8") as handle:
                 payload = json.load(handle)
         rows = convert(payload, include_retweets=args.include_retweets)
-    except (json.JSONDecodeError, ExportShapeError) as exc:
+        text = "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows)
+        if args.output:
+            _write_output(args.output, text)
+        else:
+            # stdout may use surrogateescape, which can emit invalid UTF-8.
+            text.encode("utf-8")
+            try:
+                sys.stdout.write(text)
+                sys.stdout.flush()
+            except OSError:
+                # Avoid a second failed flush at interpreter shutdown (exit 120).
+                if sys.stdout is sys.__stdout__:
+                    sys.stdout = None
+                raise
+    except OSError as exc:
+        sys.stderr.write(f"xreach_to_jsonl: {exc.strerror or type(exc).__name__}\n")
+        return 2
+    except (UnicodeError, json.JSONDecodeError, ValueError, RecursionError, ExportShapeError) as exc:
         sys.stderr.write(f"xreach_to_jsonl: {exc}\n")
         return 2
-    text = "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows)
-    if not args.output:
-        sys.stdout.write(text)
-        return 0
-    target = os.path.abspath(args.output)
-    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(target), prefix=".xreach-", suffix=".tmp")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(text)
-        os.replace(tmp, target)
-    except BaseException:
-        if os.path.exists(tmp):
-            os.unlink(tmp)
-        raise
     return 0
 
 

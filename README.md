@@ -321,7 +321,7 @@ Run `signal-digest <command> --help` for the installed version's exact options.
 - The bundled analyzer is rule-based and only meant for the demo; real use needs your own analyzer command (any model).
 - Single-machine, file-based state. No multi-user or cloud mode.
 - Not on PyPI yet; install from a checkout.
-- Idempotency covers identical decisions only: two different decisions for the same packet both commit. Run one analyzer per packet.
+- Retrying an identical decision is idempotent. The kernel rejects conflicting decisions for the same packet.
 - The bundled rule-based analyzer can emit an action item outside its top three and be rejected by the kernel; it is a demo, not a production analyzer.
 - Some error strings in source health may still contain file names; review packets before sharing them.
 
